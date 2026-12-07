@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::types::{AppConfig, NetworkCategory, NetworkInfo};
+use crate::types::{AppConfig, NetworkCategory, NetworkInfo, TargetWarpAction};
 
 const APP_DIR_NAME: &str = "WarpAutoGuard";
 const CONFIG_FILE_NAME: &str = "config.toml";
@@ -117,7 +117,7 @@ pub fn save_config_to(path: &Path, config: &AppConfig) -> Result<()> {
     Ok(())
 }
 
-/// Indica si una red privada está marcada para mantener WARP siempre activo.
+/// Indica si una red privada está marcada para mantener el túnel completo WARP siempre activo.
 pub fn is_network_forced(config: &AppConfig, network_name: &str) -> bool {
     let trimmed = network_name.trim();
     if trimmed.is_empty() {
@@ -153,18 +153,28 @@ pub fn toggle_forced_private_network(config: &mut AppConfig, network_name: &str)
     }
 }
 
-/// Evalúa si WARP debe conectarse (`Some(true)`), desconectarse (`Some(false)`) o no
-/// realizar cambios automáticos (`None`) según la configuración y la red actual.
-pub fn should_connect_warp(config: &AppConfig, network: Option<&NetworkInfo>) -> Option<bool> {
+/// Evalúa la acción objetivo sobre WARP según la configuración y la red activa.
+///
+/// Devuelve `None` si la automatización está pausada o no hay conexión de red.
+pub fn target_warp_action(
+    config: &AppConfig,
+    network: Option<&NetworkInfo>,
+) -> Option<TargetWarpAction> {
     if config.paused {
         return None;
     }
 
     let info = network?;
     match info.category {
-        NetworkCategory::Public => Some(true),
+        NetworkCategory::Public => Some(TargetWarpAction::FullWarp),
         NetworkCategory::Private | NetworkCategory::DomainAuthenticated => {
-            Some(is_network_forced(config, &info.name))
+            if is_network_forced(config, &info.name) {
+                Some(TargetWarpAction::FullWarp)
+            } else if config.use_doh_on_trusted {
+                Some(TargetWarpAction::DnsOnly)
+            } else {
+                Some(TargetWarpAction::Disconnect)
+            }
         }
     }
 }
@@ -195,12 +205,29 @@ mod tests {
     }
 
     #[test]
-    fn load_missing_file_returns_default() {
+    fn load_missing_file_returns_default_with_doh_enabled() {
         let dir = unique_temp_dir();
         let path = dir.join("config.toml");
 
         let loaded = load_config_from(&path).expect("debe devolver default si no existe");
         assert_eq!(loaded, AppConfig::default());
+        assert!(loaded.use_doh_on_trusted);
+    }
+
+    #[test]
+    fn load_legacy_toml_without_use_doh_on_trusted_defaults_to_true() {
+        let dir = unique_temp_dir();
+        let path = dir.join("config.toml");
+        fs::create_dir_all(&dir).expect("debe crear directorio temporal");
+        fs::write(&path, "forced_private_networks = [\"CasaWiFi\"]\npaused = false\n")
+            .expect("debe escribir config heredado");
+
+        let loaded = load_config_from(&path).expect("debe deserializar config heredado");
+        assert_eq!(loaded.forced_private_networks, vec!["CasaWiFi".to_string()]);
+        assert!(loaded.use_doh_on_trusted);
+        assert!(!loaded.paused);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -210,6 +237,7 @@ mod tests {
 
         let initial = AppConfig {
             forced_private_networks: vec!["CasaWiFi".to_string()],
+            use_doh_on_trusted: true,
             paused: false,
         };
         save_config_to(&path, &initial).expect("debe guardar configuración inicial");
@@ -221,6 +249,7 @@ mod tests {
 
         let updated = AppConfig {
             forced_private_networks: vec!["CasaWiFi".to_string(), "OficinaCorp".to_string()],
+            use_doh_on_trusted: false,
             paused: true,
         };
         save_config_to(&path, &updated).expect("debe reemplazar configuración existente");
@@ -249,7 +278,6 @@ mod tests {
         assert!(config.forced_private_networks.is_empty());
         assert!(!is_network_forced(&config, "MiRedCasa"));
 
-        // Simula duplicados preexistentes en disco y verifica limpieza al alternar.
         config.forced_private_networks = vec![
             "Oficina".to_string(),
             " Oficina ".to_string(),
@@ -260,37 +288,64 @@ mod tests {
     }
 
     #[test]
-    fn should_connect_warp_evaluates_all_rules() {
+    fn target_warp_action_evaluates_full_warp_doh_and_disconnect() {
         let mut config = AppConfig::default();
         let public_net = make_network("CafeWiFi", NetworkCategory::Public);
         let private_net = make_network("CasaWiFi", NetworkCategory::Private);
         let domain_net = make_network("CorpAD", NetworkCategory::DomainAuthenticated);
 
         // Sin red -> None
-        assert_eq!(should_connect_warp(&config, None), None);
+        assert_eq!(target_warp_action(&config, None), None);
 
-        // Pública -> Conectar
-        assert_eq!(should_connect_warp(&config, Some(&public_net)), Some(true));
+        // Pública -> FullWarp siempre
+        assert_eq!(
+            target_warp_action(&config, Some(&public_net)),
+            Some(TargetWarpAction::FullWarp)
+        );
 
-        // Privada no listada -> Desconectar
-        assert_eq!(should_connect_warp(&config, Some(&private_net)), Some(false));
+        // Privada / Dominio no listada con use_doh_on_trusted = true -> DnsOnly
+        assert_eq!(
+            target_warp_action(&config, Some(&private_net)),
+            Some(TargetWarpAction::DnsOnly)
+        );
+        assert_eq!(
+            target_warp_action(&config, Some(&domain_net)),
+            Some(TargetWarpAction::DnsOnly)
+        );
 
-        // DomainAuthenticated no listada -> Desconectar
-        assert_eq!(should_connect_warp(&config, Some(&domain_net)), Some(false));
+        // Privada / Dominio no listada con use_doh_on_trusted = false -> Disconnect
+        config.use_doh_on_trusted = false;
+        assert_eq!(
+            target_warp_action(&config, Some(&private_net)),
+            Some(TargetWarpAction::Disconnect)
+        );
+        assert_eq!(
+            target_warp_action(&config, Some(&domain_net)),
+            Some(TargetWarpAction::Disconnect)
+        );
+        // Pública sigue siendo FullWarp aunque use_doh_on_trusted sea false
+        assert_eq!(
+            target_warp_action(&config, Some(&public_net)),
+            Some(TargetWarpAction::FullWarp)
+        );
 
-        // Privada en forced_private_networks -> Conectar
+        // Privada / Dominio en forced_private_networks -> FullWarp sin importar use_doh_on_trusted
         assert!(toggle_forced_private_network(&mut config, "CasaWiFi"));
-        assert_eq!(should_connect_warp(&config, Some(&private_net)), Some(true));
-
-        // DomainAuthenticated en forced_private_networks -> Conectar
         assert!(toggle_forced_private_network(&mut config, "CorpAD"));
-        assert_eq!(should_connect_warp(&config, Some(&domain_net)), Some(true));
+        assert_eq!(
+            target_warp_action(&config, Some(&private_net)),
+            Some(TargetWarpAction::FullWarp)
+        );
+        assert_eq!(
+            target_warp_action(&config, Some(&domain_net)),
+            Some(TargetWarpAction::FullWarp)
+        );
 
-        // Paused -> None incluso en red pública o privada forzada
+        // Paused -> None en todos los casos
         config.paused = true;
-        assert_eq!(should_connect_warp(&config, Some(&public_net)), None);
-        assert_eq!(should_connect_warp(&config, Some(&private_net)), None);
-        assert_eq!(should_connect_warp(&config, Some(&domain_net)), None);
-        assert_eq!(should_connect_warp(&config, None), None);
+        assert_eq!(target_warp_action(&config, Some(&public_net)), None);
+        assert_eq!(target_warp_action(&config, Some(&private_net)), None);
+        assert_eq!(target_warp_action(&config, Some(&domain_net)), None);
+        assert_eq!(target_warp_action(&config, None), None);
     }
 }

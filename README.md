@@ -1,17 +1,17 @@
 # WarpAutoGuard (`warp-auto-guard`)
 
-Utilidad nativa, silenciosa y ultraligera para Windows 10 y Windows 11 (`x86_64`) que automatiza el estado de Cloudflare WARP (`warp-cli`) según el perfil de confianza de la red activa detectada por Windows.
+Utilidad nativa, silenciosa y ultraligera para Windows 10 y Windows 11 (`x86_64`) que selecciona dinámicamente el modo de Cloudflare WARP (`warp+doh`, `doh` o desconexión) según el perfil de confianza de la red activa detectada por Windows.
 
 ## Problema que resuelve
 
-Al cambiar entre redes públicas (aeropuertos, cafeterías, Wi-Fi abiertas) y redes privadas de confianza (hogar, oficina, dominio corporativo), mantener Cloudflare WARP activado o desactivado manualmente es propenso a olvidos. `WarpAutoGuard` observa en segundo plano el perfil de red asignado por Windows y aplica la política automáticamente:
+Al alternar entre redes públicas (aeropuertos, cafeterías, Wi-Fi abiertas) y redes privadas confiables (hogar, oficina, dominio corporativo), cambiar manualmente el modo de Cloudflare WARP o desconectarlo es propenso a olvidos. `WarpAutoGuard` observa en segundo plano el perfil de red asignado por Windows y aplica la política automáticamente:
 
-- Red **Pública**: conecta WARP automáticamente.
-- Red **Privada** o **Dominio**: desconecta WARP automáticamente, salvo que el usuario marque la excepción `"Activar siempre WARP en esta red privada"` desde el menú de la bandeja del sistema.
-- Red **Sin conexión**: mantiene el estado sin invocar cambios innecesarios.
-- Modo **Pausado**: suspende temporalmente las transiciones automáticas manteniendo el monitoreo visual.
+- **Redes Públicas o Privadas forzadas:** activa el túnel completo **Traffic and DNS (`warp+doh`)** y conecta WARP. Permite recordar excepciones en redes privadas mediante la opción `"Activar siempre WARP en esta red privada"`.
+- **Redes Privadas confiables (`Private` / `DomainAuthenticated`):** activa por defecto **DNS only (`doh`)** sobre HTTPS para proteger las consultas DNS sin el overhead de enrutar todo el tráfico por el túnel. Desde el menú del System Tray (`use_doh_on_trusted` en `config.toml`) se puede alternar en cualquier momento entre `doh` (`"Usar DNS seguro (DoH) en redes privadas confiables"`) o desconexión total (`warp-cli disconnect`).
+- **Sin conexión:** mantiene el estado actual sin invocar cambios innecesarios.
+- **Modo Pausado:** suspende temporalmente las transiciones automáticas manteniendo el monitoreo visual.
 
-La aplicación corre sin ventana de consola (`#![windows_subsystem = "windows"]`), consume mínimos recursos en reposo y se controla desde un icono en el System Tray con estado gráfico generado en memoria (verde = WARP activo, ámbar/gris = WARP inactivo).
+La aplicación corre sin ventana de consola (`#![windows_subsystem = "windows"]`), consume mínimos recursos en reposo y se controla desde el System Tray con icono RGBA embebido en memoria: verde (`warp+doh`), azul/cian (`doh`) y ámbar/gris (desconectado).
 
 ## Arquitectura por módulos
 
@@ -19,16 +19,16 @@ La aplicación corre sin ventana de consola (`#![windows_subsystem = "windows"]`
 src/
 ├── main.rs      Instancia única (CreateMutexW), trabajador secuencial de warp-cli y bucle Win32 (GetMessageW)
 ├── network.rs   Detección COM STA con INetworkListManager y suscripción INetworkListManagerEvents + respaldo 1.5s
-├── warp.rs      Envoltorio de warp-cli (status/connect/disconnect) con CREATE_NO_WINDOW (0x08000000)
+├── warp.rs      Control de modos (warp+doh / doh / disconnect) e inspección de settings con CREATE_NO_WINDOW (0x08000000)
 ├── config.rs    Lectura y escritura atómica (.tmp + sync_all + rename) en %APPDATA%\WarpAutoGuard\config.toml
-├── tray.rs      Icono RGBA 32x32 embebido en memoria y menú contextual nativo (tray-icon + muda)
-└── types.rs     Contratos compartidos (NetworkCategory, NetworkInfo, WarpStatus, AppConfig, AppEvent)
+├── tray.rs      Icono RGBA 32x32 en memoria (verde/azul/ámbar) y menú contextual nativo (tray-icon + muda)
+└── types.rs     Contratos compartidos (NetworkCategory, TargetWarpAction, WarpStatus, AppConfig, AppEvent)
 ```
 
 Características técnicas clave:
 - **Eventos de red nativos (COM STA)**: utiliza `INetworkListManager` e `IConnectionPointContainer` (`INetworkListManagerEvents`) para reaccionar en menos de 2 segundos ante cambios de red o de categoría Pública/Privada.
 - **Cero parpadeo de consola**: todas las ejecuciones de `warp-cli` emplean `CommandExt::creation_flags(0x08000000)` (`CREATE_NO_WINDOW`).
-- **Binario 100% autónomo (`~767 KB`)**: compilado con `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = true` y enlazado estático de CRT (`+crt-static` en `.cargo/config.toml`), sin dependencias de `vcruntime140.dll`.
+- **Binario 100% autónomo (`~771 KB`)**: compilado con `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = true` y enlazado estático de CRT (`+crt-static` en `.cargo/config.toml`), sin dependencias de `vcruntime140.dll`.
 
 ## Requisitos previos
 

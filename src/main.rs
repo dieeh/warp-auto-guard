@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::tray::TrayController;
-use crate::types::{AppConfig, AppEvent, NetworkState, WarpStatus};
+use crate::types::{AppConfig, AppEvent, NetworkState, TargetWarpAction, WarpStatus};
 
 const UI_TIMER_INTERVAL_MS: u32 = 250;
 const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -71,8 +71,7 @@ impl Drop for SingleInstanceGuard {
 /// Comandos ejecutados secuencialmente en el hilo trabajador de `warp-cli`.
 enum WarpCommand {
     Refresh,
-    Connect,
-    Disconnect,
+    Apply(TargetWarpAction),
     Shutdown,
 }
 
@@ -137,11 +136,8 @@ fn run_warp_worker(cmd_rx: mpsc::Receiver<WarpCommand>, event_tx: mpsc::Sender<A
 
         match latest_cmd {
             WarpCommand::Shutdown => break,
-            WarpCommand::Connect => {
-                let _ = warp::connect();
-            }
-            WarpCommand::Disconnect => {
-                let _ = warp::disconnect();
+            WarpCommand::Apply(action) => {
+                let _ = warp::apply_action(action);
             }
             WarpCommand::Refresh => {}
         }
@@ -150,6 +146,7 @@ fn run_warp_worker(cmd_rx: mpsc::Receiver<WarpCommand>, event_tx: mpsc::Sender<A
             Ok(status) => status,
             Err(err) => WarpStatus::Unknown(err.to_string()),
         };
+
         let is_connecting = matches!(status, WarpStatus::Connecting);
         if event_tx.send(AppEvent::WarpStatusChanged(status)).is_err() {
             break;
@@ -169,17 +166,18 @@ struct AppState {
 
 impl AppState {
     fn apply_policy(&self) {
-        let Some(should_connect) = config::should_connect_warp(&self.config, self.network.as_ref())
-        else {
+        let Some(target) = config::target_warp_action(&self.config, self.network.as_ref()) else {
             return;
         };
 
-        if should_connect {
-            if !self.warp_status.is_active() {
-                self.warp_worker.send(WarpCommand::Connect);
-            }
-        } else if !matches!(self.warp_status, WarpStatus::Disconnected) {
-            self.warp_worker.send(WarpCommand::Disconnect);
+        let already_satisfied = match target {
+            TargetWarpAction::FullWarp => matches!(self.warp_status, WarpStatus::ConnectedWarp),
+            TargetWarpAction::DnsOnly => matches!(self.warp_status, WarpStatus::ConnectedDoh),
+            TargetWarpAction::Disconnect => matches!(self.warp_status, WarpStatus::Disconnected),
+        };
+
+        if !already_satisfied {
+            self.warp_worker.send(WarpCommand::Apply(target));
         }
     }
 
@@ -217,6 +215,12 @@ impl AppState {
                         self.sync_tray();
                     }
                 }
+            }
+            AppEvent::ToggleDohOnTrusted => {
+                self.config.use_doh_on_trusted = !self.config.use_doh_on_trusted;
+                let _ = config::save_config(&self.config);
+                self.apply_policy();
+                self.sync_tray();
             }
             AppEvent::TogglePause => {
                 self.config.paused = !self.config.paused;
