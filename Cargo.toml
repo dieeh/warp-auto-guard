@@ -1,0 +1,28 @@
+[package]
+name = "warp-auto-guard"
+version = "0.1.0"
+edition = "2021"
+description = "Aplicación ultraligera para Windows que automatiza Cloudflare WARP según el perfil de red."
+
+[dependencies]
+anyhow = "1.0.105"
+dirs = "7.0.0"
+muda = "0.22.2"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
+tray-icon = "0.28.0"
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Networking_NetworkListManager",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.101.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

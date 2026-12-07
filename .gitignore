@@ -1,0 +1,16 @@
+# Artefactos de compilación de Rust
+/target/
+**/*.rs.bk
+
+# Configuraciones locales generadas en pruebas (raíz únicamente; mantiene .cargo/config.toml)
+/config.toml
+/config.toml.tmp
+
+# Archivos temporales de editores y sistema
+.zed/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
