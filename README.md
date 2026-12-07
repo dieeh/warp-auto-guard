@@ -26,6 +26,7 @@ src/
 ```
 
 Características técnicas clave:
+
 - **Eventos de red nativos (COM STA)**: utiliza `INetworkListManager` e `IConnectionPointContainer` (`INetworkListManagerEvents`) para reaccionar en menos de 2 segundos ante cambios de red o de categoría Pública/Privada.
 - **Cero parpadeo de consola**: todas las ejecuciones de `warp-cli` emplean `CommandExt::creation_flags(0x08000000)` (`CREATE_NO_WINDOW`).
 - **Binario 100% autónomo (`~771 KB`)**: compilado con `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = true` y enlazado estático de CRT (`+crt-static` en `.cargo/config.toml`), sin dependencias de `vcruntime140.dll`.
@@ -74,6 +75,13 @@ Para deshabilitar el arranque automático:
 ```powershell
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "WarpAutoGuard"
 ```
+
+## Documentación Técnica
+
+- [Arquitectura del Sistema](docs/arquitectura.md) — Diagrama de componentes, concurrencia COM STA y aislamiento de hilos.
+- [Flujo de Decisión y Secuencia](docs/flujo-estados.md) — Árbol de reglas (`warp+doh` vs `doh`) y secuencia de eventos.
+- [Resiliencia y Máquina de Estados](docs/resiliencia-estados.md) — Manejo de concurrencia, estados transitorios de conexión y recuperación tras suspensión.
+- [Instalación y Operación](docs/instalacion-operacion.md) — Compilación estática, despliegue en `AppData` y formato de `config.toml`.
 
 ## Licencia
 
