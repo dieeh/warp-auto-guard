@@ -11,7 +11,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::core::w;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HWND,
+};
+use windows::Win32::System::LibraryLoader::{
+    SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, KillTimer, PostQuitMessage, SetTimer, TranslateMessage, MSG,
@@ -19,11 +24,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::tray::TrayController;
-use crate::types::{AppConfig, AppEvent, NetworkState, TargetWarpAction, WarpStatus};
+use crate::types::{AppConfig, AppEvent, NetworkCategory, NetworkInfo, TargetWarpAction, WarpStatus};
 
 const UI_TIMER_INTERVAL_MS: u32 = 250;
 const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const CONNECTING_RECHECK_DELAY: Duration = Duration::from_millis(1200);
+
+/// Restringe la resolución dinámica de DLLs a `%SystemRoot%\System32` para mitigar DLL Sideloading.
+fn harden_dll_search_order() {
+    // SAFETY: `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` solo modifica la política de
+    // búsqueda de DLLs del proceso actual antes de cargar componentes COM/Win32 adicionales.
+    if let Err(err) = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } {
+        eprintln!("WarpAutoGuard: no se pudo endurecer el orden de búsqueda de DLLs ({err:?})");
+    }
+}
 
 /// Guarda RAII para el mutex de instancia única de Win32.
 struct SingleInstanceGuard {
@@ -31,22 +45,28 @@ struct SingleInstanceGuard {
 }
 
 impl SingleInstanceGuard {
-    /// Intenta adquirir el mutex global de instancia única.
-    /// Devuelve `Ok(None)` si ya existe otra instancia en ejecución.
+    /// Intenta adquirir el mutex de instancia única en el espacio `Local\`.
+    /// Devuelve `Ok(None)` si ya existe otra instancia (`ERROR_ALREADY_EXISTS` o `ERROR_ACCESS_DENIED`).
     fn try_acquire() -> anyhow::Result<Option<Self>> {
-        // SAFETY: Crea un mutex nombrado en el espacio de sesión local del usuario.
-        let handle = unsafe {
+        // SAFETY: `CreateMutexW` recibe un nombre UTF-16 estático válido (`Local\...`) y atributos nulos.
+        let result = unsafe {
             CreateMutexW(
                 None,
                 false,
                 w!("Local\\WarpAutoGuard_SingleInstance_Mutex"),
-            )?
+            )
         };
 
-        // SAFETY: Consulta inmediatamente el último error Win32 tras `CreateMutexW`.
+        let handle = match result {
+            Ok(h) => h,
+            Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+
+        // SAFETY: `GetLastError` consulta de forma inmediata el código de Win32 tras `CreateMutexW`.
         let last_err = unsafe { GetLastError() };
         if last_err == ERROR_ALREADY_EXISTS {
-            // SAFETY: Libera el descriptor duplicado antes de salir.
+            // SAFETY: `handle` es un descriptor válido recién abierto por `CreateMutexW`.
             unsafe {
                 let _ = CloseHandle(handle);
             }
@@ -60,9 +80,25 @@ impl SingleInstanceGuard {
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         if !self.handle.is_invalid() {
-            // SAFETY: Libera el handle del mutex adquirido al iniciar la aplicación.
+            // SAFETY: Libera el descriptor del mutex adquirido exitosamente por esta instancia.
             unsafe {
                 let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// Guarda RAII para el temporizador Win32 del bucle principal.
+struct MainTimerGuard {
+    timer_id: usize,
+}
+
+impl Drop for MainTimerGuard {
+    fn drop(&mut self) {
+        if self.timer_id != 0 {
+            // SAFETY: `timer_id` fue creado mediante `SetTimer(None, ...)` en este hilo Win32.
+            unsafe {
+                let _ = KillTimer(None, self.timer_id);
             }
         }
     }
@@ -137,7 +173,9 @@ fn run_warp_worker(cmd_rx: mpsc::Receiver<WarpCommand>, event_tx: mpsc::Sender<A
         match latest_cmd {
             WarpCommand::Shutdown => break,
             WarpCommand::Apply(action) => {
-                let _ = warp::apply_action(action);
+                if let Err(err) = warp::apply_action(action) {
+                    eprintln!("WarpAutoGuard: error aplicando acción WARP ({err:#})");
+                }
             }
             WarpCommand::Refresh => {}
         }
@@ -157,7 +195,8 @@ fn run_warp_worker(cmd_rx: mpsc::Receiver<WarpCommand>, event_tx: mpsc::Sender<A
 
 struct AppState {
     config: AppConfig,
-    network: NetworkState,
+    networks: Vec<NetworkInfo>,
+    network_query_failed: bool,
     warp_status: WarpStatus,
     tray: TrayController,
     warp_worker: WarpWorker,
@@ -166,8 +205,19 @@ struct AppState {
 
 impl AppState {
     fn apply_policy(&self) {
-        let Some(target) = config::target_warp_action(&self.config, self.network.as_ref()) else {
+        if self.config.paused {
             return;
+        }
+
+        let target = if self.network_query_failed {
+            // Evaluación fail-closed ante fallo al consultar interfaces de red.
+            TargetWarpAction::FullWarp
+        } else {
+            let Some(action) = config::target_warp_action_for_networks(&self.config, &self.networks)
+            else {
+                return;
+            };
+            action
         };
 
         let already_satisfied = match target {
@@ -182,16 +232,38 @@ impl AppState {
     }
 
     fn sync_tray(&mut self) {
-        let _ = self
-            .tray
-            .update(&self.warp_status, self.network.as_ref(), &self.config);
+        let display_network = if self.network_query_failed {
+            None
+        } else {
+            config::select_display_network(&self.config, &self.networks)
+        };
+        let allow_force_private = !self.network_query_failed
+            && !self
+                .networks
+                .iter()
+                .any(|net| net.category == NetworkCategory::Public);
+
+        let _ = self.tray.update(
+            &self.warp_status,
+            display_network,
+            &self.config,
+            allow_force_private,
+        );
     }
 
     fn handle_event(&mut self, event: AppEvent) -> bool {
         match event {
-            AppEvent::NetworkChanged(new_network) => {
-                if self.network != new_network {
-                    self.network = new_network;
+            AppEvent::NetworkChanged(new_networks) => {
+                if self.network_query_failed || self.networks != new_networks {
+                    self.networks = new_networks;
+                    self.network_query_failed = false;
+                    self.apply_policy();
+                    self.sync_tray();
+                }
+            }
+            AppEvent::NetworkQueryFailed => {
+                if !self.network_query_failed {
+                    self.network_query_failed = true;
                     self.apply_policy();
                     self.sync_tray();
                 }
@@ -203,28 +275,38 @@ impl AppState {
                 }
             }
             AppEvent::ToggleForcePrivateNetwork => {
-                let should_toggle = self
-                    .network
-                    .as_ref()
-                    .is_some_and(|net| net.category.is_private());
-                if should_toggle {
-                    if let Some(net) = self.network.as_ref() {
-                        config::toggle_forced_private_network(&mut self.config, &net.name);
-                        let _ = config::save_config(&self.config);
-                        self.apply_policy();
-                        self.sync_tray();
+                let has_public = self
+                    .networks
+                    .iter()
+                    .any(|net| net.category == NetworkCategory::Public);
+                if !self.network_query_failed && !has_public {
+                    if let Some(net) = config::select_display_network(&self.config, &self.networks)
+                    {
+                        if net.category.is_private() {
+                            let target_name = net.name.clone();
+                            config::toggle_forced_private_network(&mut self.config, &target_name);
+                            if let Err(err) = config::save_config(&self.config) {
+                                eprintln!("WarpAutoGuard: error guardando config.toml ({err:#})");
+                            }
+                            self.apply_policy();
+                            self.sync_tray();
+                        }
                     }
                 }
             }
             AppEvent::ToggleDohOnTrusted => {
                 self.config.use_doh_on_trusted = !self.config.use_doh_on_trusted;
-                let _ = config::save_config(&self.config);
+                if let Err(err) = config::save_config(&self.config) {
+                    eprintln!("WarpAutoGuard: error guardando config.toml ({err:#})");
+                }
                 self.apply_policy();
                 self.sync_tray();
             }
             AppEvent::TogglePause => {
                 self.config.paused = !self.config.paused;
-                let _ = config::save_config(&self.config);
+                if let Err(err) = config::save_config(&self.config) {
+                    eprintln!("WarpAutoGuard: error guardando config.toml ({err:#})");
+                }
                 if !self.config.paused {
                     self.apply_policy();
                 }
@@ -242,10 +324,16 @@ fn run_app() -> anyhow::Result<()> {
         return Ok(());
     };
 
-    let config = config::load_config().unwrap_or_default();
+    let config = config::load_config_safe();
     let initial_warp_status =
         warp::get_status().unwrap_or_else(|e| WarpStatus::Unknown(e.to_string()));
-    let initial_network = network::current_network().unwrap_or(None);
+    let (initial_networks, initial_query_failed) = match network::current_networks() {
+        Ok(nets) => (nets, false),
+        Err(err) => {
+            eprintln!("WarpAutoGuard: error consultando red inicial ({err:#}); aplicando fail-closed");
+            (Vec::new(), true)
+        }
+    };
 
     let tray = TrayController::new()?;
     let (event_tx, event_rx) = mpsc::channel::<AppEvent>();
@@ -254,7 +342,8 @@ fn run_app() -> anyhow::Result<()> {
 
     let mut state = AppState {
         config,
-        network: initial_network,
+        networks: initial_networks,
+        network_query_failed: initial_query_failed,
         warp_status: initial_warp_status,
         tray,
         warp_worker,
@@ -264,19 +353,20 @@ fn run_app() -> anyhow::Result<()> {
     state.apply_policy();
     state.sync_tray();
 
-    // Temporizador Win32 ligero para drenar eventos de canal/menú sin consumir CPU en reposo.
-    // SAFETY: Crea un temporizador en la cola de mensajes del hilo actual.
+    // SAFETY: Crea un temporizador sin ventana en la cola de mensajes del hilo actual;
+    // `_timer_guard` garantiza invocar `KillTimer` al salir del ámbito.
     let timer_id = unsafe { SetTimer(None, 0, UI_TIMER_INTERVAL_MS, None) };
+    let _timer_guard = MainTimerGuard { timer_id };
 
     let mut msg = MSG::default();
     loop {
-        // SAFETY: Bucle principal estándar de mensajes Win32 para el tray icon y menú `muda`.
+        // SAFETY: `msg` es un `MSG` válido en pila; `GetMessageW` procesa mensajes Win32/tray/muda.
         let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if ret.0 <= 0 {
             break;
         }
 
-        // SAFETY: Despacha primero los mensajes Win32 para que `tray-icon` y `muda` procesen sus callbacks.
+        // SAFETY: Despacha primero mensajes Win32 para que `tray-icon` y `muda` procesen sus callbacks.
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -319,16 +409,12 @@ fn run_app() -> anyhow::Result<()> {
         }
     }
 
-    if timer_id != 0 {
-        // SAFETY: Libera el temporizador asociado al hilo actual.
-        unsafe {
-            let _ = KillTimer(None, timer_id);
-        }
-    }
-
     Ok(())
 }
 
 fn main() {
-    let _ = run_app();
+    harden_dll_search_order();
+    if let Err(err) = run_app() {
+        eprintln!("WarpAutoGuard: error fatal en ejecución ({err:#})");
+    }
 }

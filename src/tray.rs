@@ -4,6 +4,8 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 const ICON_SIZE: u32 = 32;
 const ICON_BYTES: usize = (ICON_SIZE * ICON_SIZE * 4) as usize;
+const MAX_DISPLAY_NETWORK_CHARS: usize = 64;
+const MAX_TOOLTIP_CHARS: usize = 120;
 
 /// Estado visual del icono en la bandeja del sistema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +155,21 @@ pub fn build_status_rgba(state: TrayVisualState) -> Vec<u8> {
     rgba
 }
 
+fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(max_chars)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "Red desconocida".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Formatea la etiqueta de estado de Cloudflare WARP reflejando modo y perfil de red.
 pub fn format_status_label(status: &WarpStatus, network: Option<&NetworkInfo>) -> String {
     match status {
@@ -166,21 +183,32 @@ pub fn format_status_label(status: &WarpStatus, network: Option<&NetworkInfo>) -
     }
 }
 
-/// Formatea la etiqueta de red activa para el menú de la bandeja.
+/// Formatea la etiqueta de red activa sanitizada para el menú de la bandeja.
 pub fn format_network_label(network: Option<&NetworkInfo>) -> String {
     match network {
-        Some(net) => format!("Red: {} ({})", net.name, net.category.label()),
+        Some(net) => {
+            let safe_name = sanitize_display_text(&net.name, MAX_DISPLAY_NETWORK_CHARS);
+            format!("Red: {} ({})", safe_name, net.category.label())
+        }
         None => "Red: Sin conexión".to_string(),
     }
 }
 
-/// Formatea el texto emergente (tooltip) del icono de la bandeja del sistema.
+/// Formatea el texto emergente (tooltip) acotado al límite seguro de `NOTIFYICONDATAW`.
 pub fn format_tooltip(status: &WarpStatus, network: Option<&NetworkInfo>) -> String {
-    format!(
+    let full = format!(
         "WarpAutoGuard — {} | {}",
         format_status_label(status, network),
         format_network_label(network)
-    )
+    );
+
+    if full.chars().count() <= MAX_TOOLTIP_CHARS {
+        full
+    } else {
+        let mut truncated: String = full.chars().take(MAX_TOOLTIP_CHARS.saturating_sub(3)).collect();
+        truncated.push_str("...");
+        truncated
+    }
 }
 
 /// Controlador del icono y menú contextual en la bandeja del sistema de Windows.
@@ -271,6 +299,7 @@ impl TrayController {
         warp_status: &WarpStatus,
         network: Option<&NetworkInfo>,
         config: &AppConfig,
+        allow_force_private: bool,
     ) -> anyhow::Result<()> {
         self.status_item
             .set_text(format_status_label(warp_status, network));
@@ -279,7 +308,7 @@ impl TrayController {
             .set_tooltip(Some(format_tooltip(warp_status, network)))?;
 
         match network {
-            Some(net) if net.category.is_private() => {
+            Some(net) if allow_force_private && net.category.is_private() => {
                 self.force_private_item.set_enabled(true);
                 let forced = crate::config::is_network_forced(config, &net.name);
                 self.force_private_item.set_checked(forced);
@@ -432,5 +461,21 @@ mod tests {
         let disconnected_tooltip = format_tooltip(&WarpStatus::Disconnected, None);
         assert!(disconnected_tooltip.contains("WARP: Desconectado"));
         assert!(disconnected_tooltip.contains("Red: Sin conexión"));
+    }
+
+    #[test]
+    fn format_network_label_and_tooltip_sanitize_and_bound_output() {
+        let dirty_net = NetworkInfo {
+            name: format!("Red\x00\n\t{}", "X".repeat(120)),
+            category: NetworkCategory::Public,
+        };
+
+        let label = format_network_label(Some(&dirty_net));
+        assert!(!label.chars().any(|c| c.is_control()));
+
+        let tooltip = format_tooltip(&WarpStatus::ConnectedWarp, Some(&dirty_net));
+        assert!(!tooltip.chars().any(|c| c.is_control()));
+        assert!(tooltip.chars().count() <= MAX_TOOLTIP_CHARS);
+        assert!(tooltip.ends_with("..."));
     }
 }

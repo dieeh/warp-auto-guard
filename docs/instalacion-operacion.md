@@ -2,17 +2,25 @@
 
 ## Requisitos del Sistema
 
-Para ejecutar el binario compilado se requiere Windows 10 o Windows 11 (`x86_64`) con el cliente oficial de Cloudflare WARP instalado y su servicio (`CloudflareWARP`) activo. El ejecutable busca `warp-cli.exe` en el `PATH` del sistema o en la ruta estándar `C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe`.
+Para ejecutar el binario compilado se requiere Windows 10 o Windows 11 (`x86_64`) con el cliente oficial de Cloudflare WARP instalado y su servicio (`CloudflareWARP`) activo.
+
+Por mitigación contra *PATH Hijacking*, `WarpAutoGuard` **no** busca `warp-cli.exe` en `%PATH%` ni en el directorio actual; únicamente valida y ejecuta el binario regular canónico en la instalación estándar del sistema (sin *symlinks* ni *reparse points*):
+
+```text
+%ProgramFiles%\Cloudflare\Cloudflare WARP\warp-cli.exe
+```
+
+*(Habitualmente `C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe`, con respaldo en `%ProgramW6432%` si aplica).*
 
 Para compilar desde el código fuente se requiere la toolchain de Rust `x86_64-pc-windows-msvc` junto con MSVC Build Tools y Windows SDK.
 
-## Compilación Estática
+## Compilación Estática y Endurecida
 
-El archivo `.cargo/config.toml` configura `-C target-feature=+crt-static` y el perfil `release` aplica optimización de tamaño (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = true`), produciendo un único ejecutable portátil sin dependencias externas de `vcruntime140.dll`:
+El archivo `.cargo/config.toml` habilita enlazado estático de CRT y Control Flow Guard (`-C target-feature=+crt-static` y `-C control-flow-guard`), mientras que el perfil `release` en `Cargo.toml` aplica `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = true` y `overflow-checks = true`, generando un único ejecutable autónomo (`~835 KB`) sin dependencias de `vcruntime140.dll`:
 
 ```powershell
+cargo test --target x86_64-pc-windows-msvc
 cargo build --release --target x86_64-pc-windows-msvc
-
 ```
 
 El binario resultante se genera en `target\x86_64-pc-windows-msvc\release\warp-auto-guard.exe`.
@@ -30,12 +38,11 @@ Copy-Item ".\target\x86_64-pc-windows-msvc\release\warp-auto-guard.exe" -Destina
 
 Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "WarpAutoGuard" -Value "`"$InstallDir\warp-auto-guard.exe`""
 Start-Process "$InstallDir\warp-auto-guard.exe"
-
 ```
 
-## Estructura de `config.toml`
+## Estructura y Límites Defensivos de `config.toml`
 
-La configuración persistente se almacena automáticamente en `%APPDATA%\WarpAutoGuard\config.toml`. Puede editarse desde el menú contextual del icono en la bandeja del sistema o directamente en texto plano:
+La configuración persistente se almacena automáticamente mediante escritura atómica (archivo temporal único con PID/contador abierto con `create_new(true)`, `sync_all` y `rename`) en `%APPDATA%\WarpAutoGuard\config.toml`:
 
 ```toml
 # Lista de redes privadas donde se fuerza el túnel completo (warp+doh)
@@ -47,8 +54,13 @@ use_doh_on_trusted = true
 
 # Pausa temporalmente la automatización sin cerrar el agente
 paused = false
-
 ```
+
+Validaciones aplicadas al leer y guardar `config.toml`:
+- Tamaño máximo permitido de lectura: `64 KiB` (`MAX_CONFIG_FILE_BYTES`).
+- Máximo `128` entradas en `forced_private_networks` (`MAX_FORCED_NETWORKS`) y `128` caracteres por nombre (`MAX_NETWORK_NAME_CHARS`), eliminando caracteres de control y duplicados.
+- Rechazo explícito de enlaces simbólicos y *reparse points* (`FILE_ATTRIBUTE_REPARSE_POINT`) tanto en el directorio `%APPDATA%\WarpAutoGuard` como en el archivo `config.toml`.
+- Si `config.toml` está corrupto, excede límites o falla la validación, la aplicación registra el error y continúa con los valores por defecto seguros (`use_doh_on_trusted = true`, `paused = false`) sin cerrarse.
 
 ## Desinstalación
 
@@ -59,5 +71,4 @@ Stop-Process -Name "warp-auto-guard" -Force -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "WarpAutoGuard" -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force "$env:LOCALAPPDATA\WarpAutoGuard" -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force "$env:APPDATA\WarpAutoGuard" -ErrorAction SilentlyContinue
-
 ```

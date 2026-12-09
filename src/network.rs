@@ -22,10 +22,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetTimer, TranslateMessage, MSG, PM_NOREMOVE, WM_QUIT, WM_TIMER, WM_USER,
 };
 
-use crate::types::{AppEvent, NetworkCategory, NetworkInfo, NetworkState};
+use crate::types::{AppEvent, NetworkCategory, NetworkInfo};
 
 /// Intervalo de respaldo (en milisegundos) para detectar cambios de categoría de red sin evento de conectividad.
 const NETWORK_POLL_INTERVAL_MS: u32 = 1500;
+/// Límite defensivo de interfaces enumeradas por consulta COM para evitar bucles anómalos.
+const MAX_ENUMERATED_NETWORKS: usize = 256;
 
 /// Guarda RAII para inicializar y liberar COM en modo STA en el hilo actual.
 struct ComGuard {
@@ -36,7 +38,8 @@ impl ComGuard {
     /// Inicializa COM en el hilo actual con `COINIT_APARTMENTTHREADED`.
     /// Si COM ya estaba inicializado en otro modo (`RPC_E_CHANGED_MODE`), no falla y evita llamar a `CoUninitialize`.
     fn init_sta() -> anyhow::Result<Self> {
-        // SAFETY: Inicializa el apartamento COM del hilo actual según las reglas de Win32.
+        // SAFETY: `CoInitializeEx(None, COINIT_APARTMENTTHREADED)` es seguro de invocar una vez por hilo;
+        // solo marcamos `should_uninit = true` si esta llamada devolvió `S_OK` o `S_FALSE`.
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if hr == S_OK || hr == S_FALSE {
             Ok(Self {
@@ -57,7 +60,8 @@ impl ComGuard {
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.should_uninit {
-            // SAFETY: Balancea únicamente una inicialización exitosa previa en este mismo hilo.
+            // SAFETY: Balancea únicamente una inicialización COM exitosa previa en este mismo hilo STA
+            // y se destruye después de liberar todos los punteros/suscripciones COM locales.
             unsafe {
                 CoUninitialize();
             }
@@ -65,7 +69,39 @@ impl Drop for ComGuard {
     }
 }
 
-/// Convierte una categoría NLM de Windows en `NetworkCategory`.
+/// Guarda RAII para desuscribir `INetworkListManagerEvents` al salir del bucle.
+struct ConnectionPointGuard {
+    connection_point: IConnectionPoint,
+    cookie: u32,
+}
+
+impl Drop for ConnectionPointGuard {
+    fn drop(&mut self) {
+        // SAFETY: `connection_point` pertenece al apartamento STA actual y `cookie` proviene de
+        // una llamada `Advise` exitosa previa que aún no fue revocada.
+        unsafe {
+            let _ = self.connection_point.Unadvise(self.cookie);
+        }
+    }
+}
+
+/// Guarda RAII para liberar el temporizador Win32 del hilo observador.
+struct ThreadTimerGuard {
+    timer_id: usize,
+}
+
+impl Drop for ThreadTimerGuard {
+    fn drop(&mut self) {
+        if self.timer_id != 0 {
+            // SAFETY: `timer_id` fue devuelto por `SetTimer(None, ...)` en este mismo hilo Win32.
+            unsafe {
+                let _ = KillTimer(None, self.timer_id);
+            }
+        }
+    }
+}
+
+/// Convierte una categoría NLM de Windows en `NetworkCategory` con respaldo fail-closed a `Public`.
 fn map_network_category(category: NLM_NETWORK_CATEGORY) -> NetworkCategory {
     match category {
         NLM_NETWORK_CATEGORY_PRIVATE => NetworkCategory::Private,
@@ -75,75 +111,122 @@ fn map_network_category(category: NLM_NETWORK_CATEGORY) -> NetworkCategory {
     }
 }
 
-/// Consulta las redes conectadas a través de `INetworkListManager` priorizando la que tenga salida a Internet.
-fn query_active_network(manager: &INetworkListManager) -> anyhow::Result<NetworkState> {
-    // SAFETY: `manager` es una instancia COM válida en el apartamento del hilo actual.
+/// Enumera todas las redes activas conectadas a Internet de forma *fail-closed*.
+///
+/// Ante errores individuales de consulta en una interfaz (conectividad o categoría), asume
+/// `NetworkCategory::Public` para nunca degradar silenciosamente la protección.
+fn query_active_networks(manager: &INetworkListManager) -> anyhow::Result<Vec<NetworkInfo>> {
+    // SAFETY: `manager` es una instancia COM válida en el apartamento STA del hilo actual.
     let networks: IEnumNetworks = unsafe { manager.GetNetworks(NLM_ENUM_NETWORK_CONNECTED)? };
+    let mut active = Vec::new();
 
-    loop {
+    for _ in 0..MAX_ENUMERATED_NETWORKS {
         let mut batch: [Option<INetwork>; 1] = [None];
         let mut fetched: u32 = 0;
 
-        // SAFETY: El búfer `batch` tiene capacidad para 1 elemento y `fetched` apunta a memoria válida.
+        // SAFETY: `batch` tiene capacidad exacta para 1 `INetwork` y `fetched` apunta a un `u32` válido en pila.
         unsafe { networks.Next(&mut batch, Some(&mut fetched))? };
         if fetched == 0 {
             break;
         }
 
-        let Some(network) = batch[0].take() else {
+        let Some(network) = batch.first_mut().and_then(Option::take) else {
             continue;
         };
 
-        // SAFETY: `network` es un puntero COM válido devuelto por `IEnumNetworks::Next`.
-        let is_internet = unsafe { network.IsConnectedToInternet()? };
-        if !is_internet.as_bool() {
-            continue;
-        }
+        // SAFETY: `network` es un puntero COM válido con conteo de referencias administrado por `windows-core`.
+        let internet_check = unsafe { network.IsConnectedToInternet() };
+        let force_fail_closed = match internet_check {
+            Ok(flag) => {
+                if !flag.as_bool() {
+                    continue;
+                }
+                false
+            }
+            Err(_) => true,
+        };
 
-        // SAFETY: `network` sigue siendo válido y se consultan sus propiedades básicas.
-        let name_bstr = unsafe { network.GetName()? };
-        let name = name_bstr.display().to_string();
-        let raw_category = unsafe { network.GetCategory()? };
+        // SAFETY: `GetName` devuelve un `BSTR` propiedad del llamador; `windows_core::BSTR` invoca
+        // `SysFreeString` automáticamente en `Drop`, permaneciendo válido mientras viva `name_bstr`.
+        let name = match unsafe { network.GetName() } {
+            Ok(name_bstr) => {
+                let raw = name_bstr.display().to_string();
+                crate::config::sanitize_network_name(&raw)
+                    .unwrap_or_else(|| "Red desconocida".to_string())
+            }
+            Err(_) => "Red desconocida".to_string(),
+        };
 
-        return Ok(Some(NetworkInfo {
-            name,
-            category: map_network_category(raw_category),
-        }));
+        let category = if force_fail_closed {
+            NetworkCategory::Public
+        } else {
+            // SAFETY: `network` sigue siendo válido dentro del mismo apartamento COM STA.
+            match unsafe { network.GetCategory() } {
+                Ok(raw_category) => map_network_category(raw_category),
+                Err(_) => NetworkCategory::Public,
+            }
+        };
+
+        active.push(NetworkInfo { name, category });
     }
 
-    Ok(None)
+    Ok(active)
 }
 
-/// Consulta la red activa conectada a Internet en el momento actual.
-///
-/// Inicializa COM en modo STA de forma segura en el hilo invocador (tolerando `RPC_E_CHANGED_MODE`)
-/// y enumera las redes conectadas, devolviendo la primera con conectividad a Internet o `Ok(None)`.
-pub fn current_network() -> anyhow::Result<Option<NetworkInfo>> {
+/// Selecciona la red de mayor riesgo (priorizando cualquier red `Public`) para consultas puntuales.
+pub fn select_highest_risk_network(networks: &[NetworkInfo]) -> Option<NetworkInfo> {
+    networks
+        .iter()
+        .find(|net| net.category == NetworkCategory::Public)
+        .cloned()
+        .or_else(|| networks.first().cloned())
+}
+
+/// Consulta todas las redes activas con salida a Internet en el momento actual.
+pub fn current_networks() -> anyhow::Result<Vec<NetworkInfo>> {
     let _com = ComGuard::init_sta()?;
 
-    // SAFETY: Crea una instancia local del servicio NetworkListManager tras inicializar COM.
+    // SAFETY: Crea una instancia local de `NetworkListManager` tras inicializar COM STA en este hilo.
     let manager: INetworkListManager =
         unsafe { CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL)? };
 
-    query_active_network(&manager)
+    query_active_networks(&manager)
+}
+
+/// Consulta la red activa de mayor riesgo conectada a Internet en el momento actual.
+pub fn current_network() -> anyhow::Result<Option<NetworkInfo>> {
+    let networks = current_networks()?;
+    Ok(select_highest_risk_network(&networks))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MonitorSnapshot {
+    Networks(Vec<NetworkInfo>),
+    QueryFailed,
 }
 
 /// Estado compartido entre el sink de eventos COM y el temporizador del hilo observador.
 struct MonitorContext {
     manager: INetworkListManager,
     sender: mpsc::Sender<AppEvent>,
-    last_state: Mutex<NetworkState>,
+    last_state: Mutex<MonitorSnapshot>,
 }
 
-// SAFETY: `MonitorContext` solo se utiliza desde el hilo STA propietario donde `manager` fue creado.
+// SAFETY: `MonitorContext` se crea y utiliza exclusivamente dentro del hilo STA propietario de
+// `manager`; ningún otro hilo accede a los punteros COM contenidos ni desreferencia `manager`.
 unsafe impl Send for MonitorContext {}
-// SAFETY: `MonitorContext` solo se utiliza desde el hilo STA propietario donde `manager` fue creado.
+// SAFETY: Los callbacks de `INetworkListManagerEvents` y `WM_TIMER` se despachan únicamente en el
+// hilo STA propietario mediante la cola de mensajes Win32.
 unsafe impl Sync for MonitorContext {}
 
 impl MonitorContext {
     fn refresh_and_notify(&self) {
-        let Ok(current) = query_active_network(&self.manager) else {
-            return;
+        let next_snapshot = match query_active_networks(&self.manager) {
+            Ok(networks) => MonitorSnapshot::Networks(networks),
+            Err(err) => {
+                eprintln!("WarpAutoGuard: error consultando redes COM ({err:#}); aplicando fail-closed");
+                MonitorSnapshot::QueryFailed
+            }
         };
 
         let mut guard = match self.last_state.lock() {
@@ -151,9 +234,16 @@ impl MonitorContext {
             Err(poisoned) => poisoned.into_inner(),
         };
 
-        if *guard != current {
-            *guard = current.clone();
-            let _ = self.sender.send(AppEvent::NetworkChanged(current));
+        if *guard != next_snapshot {
+            *guard = next_snapshot.clone();
+            match next_snapshot {
+                MonitorSnapshot::Networks(nets) => {
+                    let _ = self.sender.send(AppEvent::NetworkChanged(nets));
+                }
+                MonitorSnapshot::QueryFailed => {
+                    let _ = self.sender.send(AppEvent::NetworkQueryFailed);
+                }
+            }
         }
     }
 }
@@ -185,7 +275,8 @@ pub struct NetworkMonitorGuard {
 impl Drop for NetworkMonitorGuard {
     fn drop(&mut self) {
         if self.thread_id != 0 {
-            // SAFETY: Envía `WM_QUIT` a la cola de mensajes del hilo observador para detener su bucle Win32.
+            // SAFETY: `thread_id` corresponde al hilo Win32 del observador mientras vivió su bucle;
+            // `PostThreadMessageW` con `WM_QUIT` es segura aunque el hilo ya haya salido.
             unsafe {
                 let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
             }
@@ -199,9 +290,9 @@ impl Drop for NetworkMonitorGuard {
 
 /// Inicia un hilo STA dedicado para monitorear cambios de red y de categoría en Windows.
 ///
-/// Emite inmediatamente el estado inicial mediante `AppEvent::NetworkChanged`, registra un sink
-/// `INetworkListManagerEvents` y ejecuta un bucle de mensajes Win32 con un temporizador de respaldo
-/// de 1.5 segundos para detectar cambios de categoría (Pública/Privada) sin reconexión.
+/// Emite inmediatamente el estado inicial mediante `AppEvent::NetworkChanged` (o
+/// `AppEvent::NetworkQueryFailed` si falla la consulta inicial), registra un sink
+/// `INetworkListManagerEvents` y ejecuta un bucle Win32 con respaldo de 1.5 segundos.
 pub fn start_network_monitor(
     sender: mpsc::Sender<AppEvent>,
 ) -> anyhow::Result<NetworkMonitorGuard> {
@@ -231,12 +322,13 @@ pub fn start_network_monitor(
     }
 }
 
-/// Ejecuta el ciclo completo del hilo observador STA y libera todos los recursos COM antes de salir.
+/// Ejecuta el ciclo completo del hilo observador STA asegurando que todos los objetos COM
+/// se destruyan antes de `ComGuard` (`CoUninitialize`).
 fn run_monitor_thread(
     sender: mpsc::Sender<AppEvent>,
     ready_tx: mpsc::SyncSender<anyhow::Result<u32>>,
 ) {
-    let com = match ComGuard::init_sta() {
+    let _com = match ComGuard::init_sta() {
         Ok(guard) => guard,
         Err(err) => {
             let _ = ready_tx.send(Err(err));
@@ -247,8 +339,6 @@ fn run_monitor_thread(
     if let Err(err) = run_monitor_loop(sender, &ready_tx) {
         let _ = ready_tx.send(Err(err));
     }
-
-    drop(com);
 }
 
 /// Configura los objetos COM, notifica el estado inicial y ejecuta el bucle `GetMessageW`.
@@ -256,17 +346,26 @@ fn run_monitor_loop(
     sender: mpsc::Sender<AppEvent>,
     ready_tx: &mpsc::SyncSender<anyhow::Result<u32>>,
 ) -> anyhow::Result<()> {
-    // SAFETY: Crea `INetworkListManager` dentro del hilo STA recién inicializado.
+    // SAFETY: Crea `INetworkListManager` dentro del apartamento COM STA recién inicializado.
     let manager: INetworkListManager =
         unsafe { CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL)? };
 
-    let initial = query_active_network(&manager)?;
-    let _ = sender.send(AppEvent::NetworkChanged(initial.clone()));
+    let initial_snapshot = match query_active_networks(&manager) {
+        Ok(networks) => {
+            let _ = sender.send(AppEvent::NetworkChanged(networks.clone()));
+            MonitorSnapshot::Networks(networks)
+        }
+        Err(err) => {
+            eprintln!("WarpAutoGuard: error en consulta inicial COM ({err:#}); aplicando fail-closed");
+            let _ = sender.send(AppEvent::NetworkQueryFailed);
+            MonitorSnapshot::QueryFailed
+        }
+    };
 
     let context = Arc::new(MonitorContext {
         manager: manager.clone(),
         sender,
-        last_state: Mutex::new(initial),
+        last_state: Mutex::new(initial_snapshot),
     });
 
     let sink = NetworkEventsSink {
@@ -275,44 +374,41 @@ fn run_monitor_loop(
     let sink_unknown: IUnknown = windows::core::ComObject::new(sink).into_interface();
 
     let container: IConnectionPointContainer = manager.cast()?;
-    // SAFETY: Obtiene el punto de conexión para `INetworkListManagerEvents` y suscribe el sink.
+    // SAFETY: `container` es un `IConnectionPointContainer` válido en este apartamento STA.
     let connection_point: IConnectionPoint =
         unsafe { container.FindConnectionPoint(&INetworkListManagerEvents::IID)? };
-    // SAFETY: `sink_unknown` implementa `INetworkListManagerEvents` y permanecerá vivo hasta `Unadvise`.
+    // SAFETY: `sink_unknown` implementa `INetworkListManagerEvents` y `_cp_guard` revocará
+    // `cookie` con `Unadvise` antes de liberar `sink_unknown` y `ComGuard`.
     let cookie = unsafe { connection_point.Advise(&sink_unknown)? };
+    let _cp_guard = ConnectionPointGuard {
+        connection_point,
+        cookie,
+    };
 
     // Garantiza la creación de la cola de mensajes Win32 antes de exponer `thread_id`.
     let mut msg = MSG::default();
-    // SAFETY: `PeekMessageW` con `PM_NOREMOVE` fuerza la creación de la cola de mensajes del hilo.
+    // SAFETY: `PeekMessageW` con `PM_NOREMOVE` inicializa la cola de mensajes del hilo actual.
     unsafe {
         let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
     }
 
-    // SAFETY: Temporizador sin ventana asociado a la cola del hilo actual.
+    // SAFETY: Crea un temporizador sin ventana asociado a la cola del hilo actual.
     let timer_id = unsafe { SetTimer(None, 0, NETWORK_POLL_INTERVAL_MS, None) };
     if timer_id == 0 {
-        // SAFETY: Revierte la suscripción COM si no se pudo crear el temporizador.
-        unsafe {
-            let _ = connection_point.Unadvise(cookie);
-        }
         return Err(anyhow::anyhow!(
             "No se pudo crear el temporizador de monitoreo de red (SetTimer)"
         ));
     }
+    let _timer_guard = ThreadTimerGuard { timer_id };
 
-    // SAFETY: Devuelve el ID del hilo Win32 actual.
+    // SAFETY: `GetCurrentThreadId` no tiene precondiciones ni puede fallar.
     let thread_id = unsafe { GetCurrentThreadId() };
     if ready_tx.send(Ok(thread_id)).is_err() {
-        // SAFETY: Limpia temporizador y suscripción si el llamador abandonó la espera.
-        unsafe {
-            let _ = KillTimer(None, timer_id);
-            let _ = connection_point.Unadvise(cookie);
-        }
         return Ok(());
     }
 
     loop {
-        // SAFETY: Bucle estándar de despacho de mensajes Win32 en el hilo STA.
+        // SAFETY: `msg` es un `MSG` válido en pila; `GetMessageW` bloquea hasta recibir mensajes Win32/COM.
         let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if ret.0 <= 0 {
             break;
@@ -322,17 +418,11 @@ fn run_monitor_loop(
             context.refresh_and_notify();
         }
 
-        // SAFETY: Traduce y despacha mensajes Win32 (incluidos callbacks COM STA).
+        // SAFETY: Despacha mensajes Win32 (incluidos callbacks COM STA) para este hilo.
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-    }
-
-    // SAFETY: Limpieza ordenada de temporizador y punto de conexión antes de liberar COM.
-    unsafe {
-        let _ = KillTimer(None, timer_id);
-        let _ = connection_point.Unadvise(cookie);
     }
 
     Ok(())
@@ -340,8 +430,8 @@ fn run_monitor_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::map_network_category;
-    use crate::types::NetworkCategory;
+    use super::{map_network_category, select_highest_risk_network};
+    use crate::types::{NetworkCategory, NetworkInfo};
     use windows::Win32::Networking::NetworkListManager::{
         NLM_NETWORK_CATEGORY, NLM_NETWORK_CATEGORY_DOMAIN_AUTHENTICATED,
         NLM_NETWORK_CATEGORY_PRIVATE, NLM_NETWORK_CATEGORY_PUBLIC,
@@ -377,5 +467,23 @@ mod tests {
             map_network_category(NLM_NETWORK_CATEGORY(999)),
             NetworkCategory::Public
         );
+    }
+
+    #[test]
+    fn select_highest_risk_network_prefers_public_in_mixed_interfaces() {
+        let nets = vec![
+            NetworkInfo {
+                name: "EthernetPrivada".to_string(),
+                category: NetworkCategory::Private,
+            },
+            NetworkInfo {
+                name: "WiFiPublica".to_string(),
+                category: NetworkCategory::Public,
+            },
+        ];
+
+        let selected = select_highest_risk_network(&nets).expect("debe devolver una red");
+        assert_eq!(selected.name, "WiFiPublica");
+        assert_eq!(selected.category, NetworkCategory::Public);
     }
 }

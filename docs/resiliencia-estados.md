@@ -1,8 +1,8 @@
 # Resiliencia, Concurrencia y Máquina de Estados de WARP
 
-Dado que los equipos portátiles entran frecuentemente en suspensión (`Sleep` / `Modern Standby`) y cambian de adaptador de red de forma abrupta, el servicio subyacente de Cloudflare (`CloudflareWARP`) y el demonio `warp-cli.exe` pueden tardar varios segundos en reinicializar sus sockets tras despertar el sistema.
+Dado que los equipos portátiles entran frecuentemente en suspensión (`Sleep` / `Modern Standby`) y cambian de adaptador de red de forma abrupta, el servicio subyacente de Cloudflare (`CloudflareWARP`) y el cliente `warp-cli.exe` pueden tardar varios segundos en reinicializar sus sockets o incluso quedar bloqueados temporalmente tras despertar el sistema.
 
-Para evitar que estas latencias bloqueen la interfaz del System Tray o saturen la CPU con reintentos agresivos, `WarpAutoGuard` separa el bucle de mensajes Win32 del hilo trabajador (`run_warp_worker` en `src/main.rs`) mediante canales `std::sync::mpsc` y una máquina de estados con verificación diferida.
+Para evitar que estas latencias bloqueen la interfaz del System Tray, agoten memoria o degraden la seguridad de forma silenciosa, `WarpAutoGuard` separa el bucle de mensajes Win32 del hilo trabajador (`run_warp_worker` en `src/main.rs`) mediante canales `std::sync::mpsc`, subprocesos acotados con timeout y evaluación *fail-closed*.
 
 ## Máquina de Estados del Trabajador (`run_warp_worker`)
 
@@ -16,29 +16,28 @@ stateDiagram-v2
     Evaluating --> SwitchingMode: Modo actual distinto al objetivo
     Evaluating --> ExecutingAction: Modo actual coincide con objetivo
 
-    SwitchingMode --> ExecutingAction: warp-cli mode OK
-    SwitchingMode --> ErrorBackoff: Error al cambiar modo
+    SwitchingMode --> ExecutingAction: warp-cli mode OK (<= 10s)
+    SwitchingMode --> ErrorBackoff: Error CLI o timeout 10s (kill)
 
     ExecutingAction --> VerifyingState: warp-cli connect o disconnect OK
-    ExecutingAction --> ErrorBackoff: Error de ejecucion CLI
+    ExecutingAction --> ErrorBackoff: Error CLI o timeout 10s (kill)
 
     VerifyingState --> ConnectingWait: Estado Connecting
-    VerifyingState --> Synced: Estado Connected o Disconnected
+    VerifyingState --> Synced: ConnectedWarp, ConnectedDoh o Disconnected
 
-    ConnectingWait --> QueryingStatus: Timeout recheck sin bloquear UI
+    ConnectingWait --> QueryingStatus: Timeout 1.2s sin bloquear UI
     ConnectingWait --> Evaluating: Nuevo comando Apply recibido
 
-    ErrorBackoff --> Idle: Notifica Error y espera fallback 1.5s
-    Synced --> Idle: Actualiza icono y menu en Tray
-
+    ErrorBackoff --> Idle: Notifica Unknown y espera próximo ciclo
+    Synced --> Idle: Actualiza icono y menú en Tray
 ```
 
-## Estrategia de Sincronización y Manejo de Fallos
+## Estrategia de Sincronización, Límites y Manejo de Fallos
 
-La arquitectura implementa tres mecanismos de protección para garantizar estabilidad en segundo plano en Windows 10 y Windows 11.
+La arquitectura implementa cinco mecanismos de protección y resiliencia para operar en segundo plano de forma segura en Windows 10 y Windows 11:
 
-En primer lugar, la **desacoplación mediante canales `mpsc`** evita que cualquier subproceso `warp-cli.exe` congele el menú contextual. Cuando el usuario hace clic en el System Tray o Windows dispara un evento COM `INetworkListManagerEvents`, el hilo principal envía un mensaje no bloqueante al trabajador y retorna de inmediato al bucle `GetMessageW`.
-
-En segundo lugar, durante la transición de conexión (`WarpStatus::Connecting`), el trabajador entra en una **espera interrumpible con `recv_timeout`**. Si el usuario vuelve a cambiar de red o alterna una opción del menú mientras WARP aún está negociando el túnel WireGuard, el nuevo comando interrumpe el temporizador al instante y aplica el estado más reciente sin encolar acciones obsoletas.
-
-Por último, ante **errores transitorios tras despertar de suspensión** (cuando `warp-svc` aún no responde a `warp-cli status`), el fallo se captura de forma controlada, se reporta en el menú de estado del System Tray y se reevalúa automáticamente en el siguiente ciclo de verificación del observador de red (`1500 ms`), recuperando el túnel o el modo DoH sin intervención manual.
+1. **Desacoplación mediante canales `mpsc` y colapso de comandos:** cuando el usuario interactúa con el System Tray o Windows dispara un evento COM `INetworkListManagerEvents`, el hilo principal envía un mensaje no bloqueante al trabajador y retorna de inmediato al bucle `GetMessageW`. Si se acumulan múltiples comandos mientras `warp-cli.exe` ejecuta, el trabajador prioriza `Shutdown` o colapsa al comando más reciente sin ejecutar acciones obsoletas.
+2. **Timeout de subprocesos (`10 s`) y lectura acotada (`64 KiB`):** cada invocación de `warp-cli.exe` en `src/warp.rs` corre con hilos lectores independientes para `stdout` y `stderr` acotados a `64 KiB` (evitando *pipe deadlocks* y consumo ilimitado de RAM). Si el demonio `warp-svc` no responde en `10 s`, el hijo se termina explícitamente con `kill()` + `wait()` para no bloquear al trabajador indefinidamente.
+3. **Espera interrumpible durante `WarpStatus::Connecting`:** tras solicitar conexión, el trabajador espera `1200 ms` con `recv_timeout` para confirmar la transición a `ConnectedWarp` o `ConnectedDoh`. Cualquier nuevo evento de red o clic en el menú interrumpe la espera al instante.
+4. **Recuperación *fail-closed* ante errores de consulta COM (`AppEvent::NetworkQueryFailed`):** si `INetworkListManager` devuelve error transitorio al despertar de suspensión, `WarpAutoGuard` nunca degrada protección a `DnsOnly` ni `Disconnect`; fuerza `TargetWarpAction::FullWarp` (mientras no esté pausado) y retoma la evaluación normal automáticamente en el siguiente ciclo de `1500 ms` del observador COM.
+5. **Tolerancia a configuración corrupta o manipulada (`load_config_safe`):** si `config.toml` está malformado, supera `64 KiB` o apunta a un *reparse point*, el agente no entra en pánico ni se cierra; registra el fallo de forma controlada y opera con los valores seguros por defecto (`use_doh_on_trusted = true`, `paused = false`).

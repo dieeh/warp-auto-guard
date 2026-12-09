@@ -117,8 +117,10 @@ impl Default for AppConfig {
 /// Eventos internos enviados hacia el bucle principal Win32.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppEvent {
-    /// Cambio detectado en la red activa (o `None` si no hay conexión).
-    NetworkChanged(Option<NetworkInfo>),
+    /// Cambio detectado en el conjunto de redes activas con salida a Internet.
+    NetworkChanged(Vec<NetworkInfo>),
+    /// Error transitorio al consultar COM `INetworkListManager` (evaluación fail-closed).
+    NetworkQueryFailed,
     /// Cambio detectado en el estado de `warp-cli`.
     WarpStatusChanged(WarpStatus),
     /// El usuario alternó la excepción de la red privada actual desde el menú.
